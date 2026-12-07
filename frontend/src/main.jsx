@@ -1,4 +1,3 @@
-
 import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
@@ -247,7 +246,34 @@ function App() {
           <div className="avatar">AI</div>
         </header>
 
-        {msg && <div className="notice">{msg}</div>}
+        {!TOKEN && (
+          <div className="notice" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <span>Enter your admin token (saved only in this browser):</span>
+            <input
+              type="password"
+              placeholder="Admin token"
+              style={{ flex: 1, minWidth: 220, padding: "8px 12px", borderRadius: 8 }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && e.target.value.trim()) {
+                  localStorage.setItem("token", e.target.value.trim());
+                  window.location.reload();
+                }
+              }}
+              onChange={(e) => (window.__tok = e.target.value)}
+            />
+            <button
+              onClick={() => {
+                if (window.__tok?.trim()) {
+                  localStorage.setItem("token", window.__tok.trim());
+                  window.location.reload();
+                }
+              }}
+            >
+              Save
+            </button>
+          </div>
+        )}
+        {TOKEN && msg && <div className="notice">{msg}</div>}
 
         {tab === "dashboard" && (
           <>
