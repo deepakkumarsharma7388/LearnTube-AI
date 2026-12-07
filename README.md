@@ -30,7 +30,7 @@ MONGO_URI=your-mongodb-atlas-uri
 ADMIN_TOKEN=your-long-secret
 CLIENT_URL=http://localhost:5173
 GEMINI_API_KEY=your-gemini-api-key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.8-flash
 MAX_MEDIA_BYTES=100000000
 ```
 

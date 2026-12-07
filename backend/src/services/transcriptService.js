@@ -2,114 +2,536 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { YouTubeTranscriptApi } from "youtube-transcript-ts";
-import { GoogleGenAI, createUserContent, createPartFromUri } from "@google/genai";
+import {
+  GoogleGenAI,
+  createUserContent,
+  createPartFromUri
+} from "@google/genai";
 
-const yt = new YouTubeTranscriptApi();
+// Fresh client per attempt (optional proxy: YT_PROXY=http://user:pass@host:port in .env)
+const createYT = () =>
+  new YouTubeTranscriptApi(
+    process.env.YT_PROXY
+      ? {
+          proxy: {
+            enabled: true,
+            http: process.env.YT_PROXY,
+            https: process.env.YT_PROXY
+          }
+        }
+      : {}
+  );
+
+const MAX_MEDIA_BYTES = Number(
+  process.env.MAX_MEDIA_BYTES || 100000000
+);
+
+const GEMINI_MODEL =
+  process.env.GEMINI_MODEL || "gemini-3.8-flash";
+
+const sleep = (ms) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+// ------------------------------------
+// YouTube URL ID extraction
+// ------------------------------------
 
 const youtubeId = (url) => {
-  const m = String(url).match(/(?:v=|youtu\.be\/|shorts\/|embed\/)([A-Za-z0-9_-]{6,})/);
-  return m?.[1] || null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./, "");
+
+    if (host === "youtu.be") {
+      return parsed.pathname.split("/").filter(Boolean)[0] || null;
+    }
+
+    if (
+      host !== "youtube.com" &&
+      host !== "m.youtube.com" &&
+      host !== "youtube-nocookie.com"
+    ) {
+      return null;
+    }
+
+    const id =
+      parsed.searchParams.get("v") ||
+      parsed.pathname.match(
+        /^\/(?:embed|shorts|live)\/([A-Za-z0-9_-]{11})/
+      )?.[1];
+
+    return id && /^[A-Za-z0-9_-]{11}$/.test(id)
+      ? id
+      : null;
+  } catch {
+    return null;
+  }
 };
 
-const driveId = (url) =>
-  String(url).match(/[?&]id=([A-Za-z0-9_-]+)/)?.[1] ||
-  String(url).match(/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/)?.[1] ||
-  String(url).match(/drive\.google\.com\/open\?id=([A-Za-z0-9_-]+)/)?.[1] ||
-  null;
+// ------------------------------------
+// Google Drive ID extraction
+// ------------------------------------
+
+const driveId = (url) => {
+  try {
+    const parsed = new URL(url);
+
+    const id =
+      parsed.searchParams.get("id") ||
+      parsed.pathname.match(
+        /\/file\/d\/([A-Za-z0-9_-]+)/
+      )?.[1];
+
+    return id || null;
+  } catch {
+    return null;
+  }
+};
+
+// ------------------------------------
+// Gemini client
+// ------------------------------------
+
+const getAI = () => {
+  if (!process.env.GEMINI_API_KEY) {
+    throw new Error(
+      "GEMINI_API_KEY is missing in backend/.env"
+    );
+  }
+
+  return new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY
+  });
+};
+
+// ------------------------------------
+// MIME type detection
+// ------------------------------------
+
+const getMediaInfo = (contentType, url) => {
+  const cleanType = contentType
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+
+  const extension = path.extname(
+    new URL(url).pathname
+  ).toLowerCase();
+
+  const mimeMap = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg"
+  };
+
+  const validTypes = [
+    "audio/mpeg",
+    "audio/wav",
+    "audio/mp4",
+    "audio/aac",
+    "audio/ogg",
+    "audio/flac",
+    "video/mp4",
+    "video/quicktime",
+    "video/webm",
+    "video/mpeg"
+  ];
+
+  const mimeType =
+    validTypes.includes(cleanType)
+      ? cleanType
+      : mimeMap[extension];
+
+  if (!mimeType) {
+    throw new Error(
+      `Unsupported media format. Detected content type: ${cleanType || "unknown"}.`
+    );
+  }
+
+  const ext = extension || (
+    mimeType === "audio/mpeg" ? ".mp3" :
+    mimeType === "audio/wav" ? ".wav" :
+    mimeType === "audio/mp4" ? ".m4a" :
+    mimeType === "audio/aac" ? ".aac" :
+    mimeType === "audio/ogg" ? ".ogg" :
+    mimeType === "audio/flac" ? ".flac" :
+    mimeType === "video/mp4" ? ".mp4" :
+    mimeType === "video/quicktime" ? ".mov" :
+    mimeType === "video/webm" ? ".webm" :
+    ".mpeg"
+  );
+
+  return { mimeType, ext };
+};
+
+// ------------------------------------
+// Download Google Drive media
+// ------------------------------------
 
 async function downloadDriveFile(url) {
   const id = driveId(url);
-  if (!id) throw new Error("Could not find a Google Drive file ID. Use a Drive file sharing URL.");
 
-  const response = await fetch(`https://drive.google.com/uc?export=download&id=${id}`);
-  if (!response.ok) {
-    throw new Error(`Google Drive download failed (${response.status}). Make sure the file is shared so the backend can access it.`);
+  if (!id) {
+    throw new Error(
+      "Invalid Google Drive URL. Use a valid file sharing link."
+    );
   }
 
-  const type = response.headers.get("content-type") || "application/octet-stream";
-  const length = Number(response.headers.get("content-length") || 0);
-  const max = Number(process.env.MAX_MEDIA_BYTES || 100000000);
+  const downloadUrl =
+    `https://drive.google.com/uc?export=download&id=${encodeURIComponent(id)}`;
 
-  if (length && length > max) throw new Error(`Drive file is larger than the configured ${Math.round(max / 1000000)} MB limit.`);
+  const response = await fetch(downloadUrl, {
+    redirect: "follow",
+    signal: AbortSignal.timeout(120000)
+  });
 
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (buffer.length > max) throw new Error(`Drive file is larger than the configured ${Math.round(max / 1000000)} MB limit.`);
+  if (!response.ok) {
+    throw new Error(
+      `Google Drive download failed: HTTP ${response.status}. Check file permissions.`
+    );
+  }
 
-  let ext = ".bin";
-  if (type.includes("mpeg")) ext = ".mp3";
-  else if (type.includes("wav")) ext = ".wav";
-  else if (type.includes("webm")) ext = ".webm";
-  else if (type.includes("mp4")) ext = ".mp4";
-  else if (type.includes("quicktime")) ext = ".mov";
-  else if (type.includes("ogg")) ext = ".ogg";
+  const contentType =
+    response.headers.get("content-type") || "";
 
-  const file = path.join(os.tmpdir(), `lecture-${Date.now()}${ext}`);
+  if (
+    contentType.includes("text/html") ||
+    contentType.includes("text/plain")
+  ) {
+    throw new Error(
+      "Google Drive returned a confirmation or access page instead of media. Make sure the file is accessible to anyone with the link."
+    );
+  }
+
+  const contentLength = Number(
+    response.headers.get("content-length") || 0
+  );
+
+  if (contentLength > MAX_MEDIA_BYTES) {
+    throw new Error(
+      `Media exceeds the configured ${Math.round(MAX_MEDIA_BYTES / 1000000)} MB limit.`
+    );
+  }
+
+  const { mimeType, ext } = getMediaInfo(
+    contentType || "application/octet-stream",
+    url
+  );
+
+  const buffer = Buffer.from(
+    await response.arrayBuffer()
+  );
+
+  if (!buffer.length) {
+    throw new Error("Downloaded media file is empty.");
+  }
+
+  if (buffer.length > MAX_MEDIA_BYTES) {
+    throw new Error(
+      `Media exceeds the configured ${Math.round(MAX_MEDIA_BYTES / 1000000)} MB limit.`
+    );
+  }
+
+  // Reject HTML content even if server sends an incorrect MIME type
+  const header = buffer
+    .subarray(0, 100)
+    .toString("utf8")
+    .trim()
+    .toLowerCase();
+
+  if (
+    header.startsWith("<!doctype html") ||
+    header.startsWith("<html")
+  ) {
+    throw new Error(
+      "Google Drive returned an HTML page instead of the actual media file."
+    );
+  }
+
+  const file = path.join(
+    os.tmpdir(),
+    `learntube-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`
+  );
+
   await fs.promises.writeFile(file, buffer);
-  return { file, mimeType: type };
+
+  console.log(
+    `Drive media downloaded: ${(buffer.length / 1000000).toFixed(2)} MB`
+  );
+
+  return {
+    file,
+    mimeType
+  };
 }
+
+// ------------------------------------
+// Upload media to Gemini
+// ------------------------------------
+
+async function uploadToGemini(file, mimeType) {
+  const ai = getAI();
+
+  console.log("Uploading media to Gemini...");
+
+  const uploaded = await ai.files.upload({
+    file,
+    config: {
+      mimeType
+    }
+  });
+
+  if (!uploaded?.name || !uploaded?.uri) {
+    throw new Error(
+      "Gemini media upload failed. File information is missing."
+    );
+  }
+
+  console.log("Gemini upload completed:", uploaded.name);
+
+  return uploaded;
+}
+
+// ------------------------------------
+// Wait for Gemini media processing
+// ------------------------------------
+
+async function waitForGeminiFile(ai, uploaded) {
+  let file = uploaded;
+
+  const maxAttempts = 60;
+
+  for (let i = 0; i < maxAttempts; i++) {
+    const state = String(
+      file.state?.toString?.() || file.state || ""
+    ).toUpperCase();
+
+    if (state === "ACTIVE") {
+      console.log("Gemini media is ready.");
+      return file;
+    }
+
+    if (state === "FAILED") {
+      throw new Error(
+        "Gemini could not process the uploaded media file."
+      );
+    }
+
+    if (!state) {
+      throw new Error(
+        "Gemini returned an unknown media processing state."
+      );
+    }
+
+    console.log(
+      `Waiting for Gemini media processing: ${state} (${i + 1}/${maxAttempts})`
+    );
+
+    await sleep(5000);
+
+    file = await ai.files.get({
+      name: uploaded.name
+    });
+  }
+
+  throw new Error(
+    "Gemini media processing timed out after 5 minutes."
+  );
+}
+
+// ------------------------------------
+// Transcribe Google Drive media
+// ------------------------------------
 
 async function transcribeDriveMedia(file, mimeType) {
-  if (!process.env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY is missing in backend/.env");
+  const ai = getAI();
 
-  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-  let uploaded = await ai.files.upload({
+  const uploaded = await uploadToGemini(
     file,
-    config: { mimeType }
-  });
+    mimeType
+  );
 
-  // Gemini may need a few seconds to process video files before they can be used.
-  if (mimeType.startsWith("video/") && uploaded.name) {
-    for (let i = 0; i < 60; i++) {
-      const state = uploaded.state?.toString?.() || uploaded.state || "";
-      if (!state || state === "ACTIVE") break;
-      if (state === "FAILED") throw new Error("Gemini could not process the uploaded Drive video.");
-      await new Promise((resolve) => setTimeout(resolve, 5000));
-      uploaded = await ai.files.get({ name: uploaded.name });
-    }
-  }
+  const readyFile = await waitForGeminiFile(
+    ai,
+    uploaded
+  );
+
+  console.log("Starting Gemini transcription...");
 
   const response = await ai.models.generateContent({
-    model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+    model: GEMINI_MODEL,
+
     contents: createUserContent([
-      `Transcribe this lecture accurately and completely. Preserve the spoken meaning, important terminology, numbers, examples, steps, definitions and tool names. Do not summarize. Return only the transcript text. If the audio is unclear, mark the unclear portion rather than inventing words.`,
-      createPartFromUri(uploaded.uri, uploaded.mimeType || mimeType)
+      `
+You are an accurate lecture transcription engine.
+
+Transcribe the entire supplied audio/video recording.
+
+Instructions:
+
+1. Return the spoken content as a transcript.
+2. Preserve the original meaning and sequence.
+3. Include important technical terminology.
+4. Preserve numbers, definitions, examples and tool names.
+5. Do not summarize or explain.
+6. Do not invent missing words.
+7. Mark unclear speech as [unclear].
+8. Keep the original language wherever possible.
+9. Do not skip sections intentionally.
+
+Return only the transcript.
+      `,
+      createPartFromUri(
+        readyFile.uri,
+        readyFile.mimeType || mimeType
+      )
     ]),
-    config: { temperature: 0.1 }
+
+    config: {
+      temperature: 0.1,
+      maxOutputTokens: 8192
+    }
   });
 
-  return response.text || "";
+  const transcript = response.text || "";
+
+  if (!transcript.trim()) {
+    throw new Error(
+      "Gemini could not extract a transcript from this media file."
+    );
+  }
+
+  return transcript.trim();
 }
 
-export const getTranscript = async ({ url, source }) => {
-  if (source === "YouTube") {
-    const id = youtubeId(url);
-    if (!id) throw new Error("Invalid YouTube URL.");
+// ------------------------------------
+// YouTube transcript
+// ------------------------------------
 
+async function getYouTubeTranscript(url) {
+  const id = youtubeId(url);
+
+  if (!id) {
+    throw new Error("Invalid YouTube URL.");
+  }
+
+  const maxAttempts = 4;
+  let lastError;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const response = await yt.fetchTranscript(id, { languages: ["en", "hi"] });
-      const text = response.transcript.snippets
-        .map((s) => s.text)
+      console.log(
+        `Fetching YouTube transcript: ${id} (attempt ${attempt}/${maxAttempts})`
+      );
+
+      const response = await createYT().fetchTranscript(id, {
+        languages: ["en", "hi"]
+      });
+
+      const snippets = response?.transcript?.snippets || [];
+
+      const transcript = snippets
+        .map((snippet) => snippet.text || "")
+        .filter(Boolean)
         .join(" ")
         .replace(/\s+/g, " ")
         .trim();
 
-      if (!text) throw new Error("No YouTube transcript/captions were available for this lecture.");
-      return text;
+      if (!transcript) {
+        throw new Error("No YouTube captions were available.");
+      }
+
+      console.log(
+        `YouTube transcript fetched: ${snippets.length} segments`
+      );
+
+      return transcript;
+
     } catch (error) {
-      throw new Error(`YouTube transcript could not be fetched. Make sure captions/transcript are available. ${error.message || ""}`.trim());
+      lastError = error;
+      const msg = String(error?.message || "").toLowerCase();
+
+      // Only network problems are worth retrying.
+      // "no captions", "disabled", "unavailable video" will not change.
+      const temporary =
+        /timeout|timed out|econnreset|econnaborted|etimedout|eai_again|enotfound|socket|network|429|5\d\d/.test(msg);
+
+      console.error(
+        `YouTube transcript error (attempt ${attempt}):`,
+        error.message
+      );
+
+      if (!temporary || attempt === maxAttempts) break;
+
+      const delay = 3000 * attempt;
+      console.log(`Retrying YouTube in ${delay / 1000}s...`);
+      await sleep(delay);
     }
+  }
+
+  throw new Error(
+    `YouTube transcript could not be fetched: ${lastError?.message || "Unknown error"}`
+  );
+}
+
+// ------------------------------------
+// Main transcript service
+// ------------------------------------
+
+export const getTranscript = async ({
+  url,
+  source
+}) => {
+  if (!url) {
+    throw new Error("Lecture URL is required.");
+  }
+
+  if (source === "YouTube") {
+    return getYouTubeTranscript(url);
   }
 
   if (source === "Google Drive") {
-    const { file, mimeType } = await downloadDriveFile(url);
+    let media;
+
     try {
-      const transcript = await transcribeDriveMedia(file, mimeType);
-      if (!transcript.trim()) throw new Error("Gemini could not extract a transcript from this Drive media file.");
-      return transcript.trim();
+      media = await downloadDriveFile(url);
+
+      const transcript = await transcribeDriveMedia(
+        media.file,
+        media.mimeType
+      );
+
+      if (!transcript) {
+        throw new Error(
+          "Generated transcript is empty."
+        );
+      }
+
+      console.log(
+        "Google Drive transcription completed."
+      );
+
+      return transcript;
+
     } finally {
-      await fs.promises.unlink(file).catch(() => {});
+      if (media?.file) {
+        await fs.promises.unlink(
+          media.file
+        ).catch(() => {});
+
+        console.log("Temporary media file deleted.");
+      }
     }
   }
 
-  throw new Error("Automatic transcription is currently supported for YouTube captions and accessible Google Drive audio/video files.");
+  throw new Error(
+    "Automatic transcription is supported only for YouTube captions and accessible Google Drive audio/video files."
+  );
 };
