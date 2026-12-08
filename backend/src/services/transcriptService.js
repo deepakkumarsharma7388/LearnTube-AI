@@ -482,6 +482,79 @@ async function getYouTubeTranscript(url) {
 }
 
 // ------------------------------------
+// Fallback: let Gemini read the public YouTube video directly.
+// Used when YouTube blocks the server (common on Render/Vercel/AWS IPs).
+// ------------------------------------
+
+async function transcribeYouTubeWithGemini(url) {
+  const ai = getAI();
+
+  const models = [
+    ...new Set([
+      process.env.GEMINI_MODEL || "gemini-3.8-flash",
+      ...(process.env.GEMINI_FALLBACK_MODELS || "gemini-3.5-flash-lite")
+        .split(",")
+        .map((m) => m.trim())
+        .filter(Boolean)
+    ])
+  ];
+
+  const id = youtubeId(url);
+  const videoUrl = `https://www.youtube.com/watch?v=${id}`;
+
+  const prompt = `
+You are an accurate lecture transcription engine.
+
+Transcribe the spoken content of this video.
+
+1. Return only the transcript, in the original language(s) spoken.
+2. Keep the original meaning and order. Do not summarize or explain.
+3. Preserve numbers, tool names, definitions and examples.
+4. Mark unclear speech as [unclear].
+5. Do not invent missing words.
+  `;
+
+  let lastError;
+
+  for (let round = 1; round <= 2; round++) {
+    for (const model of models) {
+      try {
+        console.log(`Gemini YouTube transcription: model=${model}`);
+
+        const response = await ai.models.generateContent({
+          model,
+          contents: createUserContent([
+            prompt,
+            { fileData: { fileUri: videoUrl } }
+          ]),
+          config: {
+            temperature: 0.1,
+            maxOutputTokens: 30000
+          }
+        });
+
+        const text = (response.text || "").trim();
+
+        if (!text) throw new Error("Gemini returned an empty transcript.");
+
+        return text;
+
+      } catch (error) {
+        lastError = error;
+        console.error(
+          `Gemini YouTube transcription error (model=${model}):`,
+          error.message
+        );
+      }
+    }
+
+    if (round < 2) await sleep(5000);
+  }
+
+  throw new Error(lastError?.message || "Gemini could not read this video.");
+}
+
+// ------------------------------------
 // Main transcript service
 // ------------------------------------
 
@@ -494,7 +567,22 @@ export const getTranscript = async ({
   }
 
   if (source === "YouTube") {
-    return getYouTubeTranscript(url);
+    try {
+      return await getYouTubeTranscript(url);
+    } catch (captionError) {
+      console.error(
+        "YouTube captions failed, trying Gemini video fallback:",
+        captionError.message
+      );
+
+      try {
+        return await transcribeYouTubeWithGemini(url);
+      } catch (geminiError) {
+        throw new Error(
+          `${captionError.message} | Gemini fallback failed: ${geminiError.message}`
+        );
+      }
+    }
   }
 
   if (source === "Google Drive") {
