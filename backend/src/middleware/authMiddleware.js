@@ -1,8 +1,3 @@
-const authMiddleware = (req, res, next) => {
-  const token = req.headers["x-admin-token"];
-  if (!token || token !== process.env.ADMIN_TOKEN) {
-    return res.status(401).json({ message: "Invalid admin token" });
-  }
-  next();
-};
+// Public mode: no admin token required. Everyone can use the app.
+const authMiddleware = (req, res, next) => next();
 export default authMiddleware;

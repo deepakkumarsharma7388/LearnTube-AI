@@ -1,6 +1,24 @@
-
 import Recording from "../models/Recording.js";
 import { parseRecordings } from "../utils/parser.js";
+
+// Get real YouTube video title (no API key needed)
+const fetchYouTubeTitle = async (url) => {
+  if (!/youtube\.com|youtu\.be/i.test(url)) return "";
+
+  try {
+    const r = await fetch(
+      `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`,
+      { signal: AbortSignal.timeout(5000) }
+    );
+
+    if (!r.ok) return "";
+
+    const j = await r.json();
+    return String(j.title || "").trim();
+  } catch {
+    return "";
+  }
+};
 import {
   processRecording,
   answerQuestion
@@ -66,6 +84,10 @@ export const importRecordings = async (req, res) => {
     const skipped = [];
     const errors = [];
 
+    // Next free day number for links pasted without "Day N"
+    const lastRec = await Recording.findOne().sort({ day: -1 }).lean();
+    let nextDay = (lastRec?.day || 0) + 1;
+
     for (const item of items) {
       try {
         // Validate URL
@@ -87,6 +109,17 @@ export const importRecordings = async (req, res) => {
         if (exists) {
           skipped.push(normalizedUrl);
           continue;
+        }
+
+        // No "Day N" in pasted text -> continue after the last saved day
+        if (!item.hasDay) {
+          item.day = nextDay++;
+        }
+
+        // No title in pasted text -> use the real YouTube video title
+        if (!item.hasTitle) {
+          const ytTitle = await fetchYouTubeTitle(normalizedUrl);
+          item.title = ytTitle || `Lecture ${item.day}`;
         }
 
         // Prepare recording data

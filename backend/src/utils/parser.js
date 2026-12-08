@@ -1,4 +1,3 @@
-
 export const detectSource = (url = "") => {
   if (/youtube\.com|youtu\.be/i.test(url)) {
     return "YouTube";
@@ -106,6 +105,7 @@ export const parseRecordings = (text = "") => {
           );
       }
 
+      const hasTitle = Boolean(title);
       title = title || `Lecture ${recordings.length + 1}`;
 
       // Assign day
@@ -124,6 +124,8 @@ export const parseRecordings = (text = "") => {
       const source = detectSource(url);
 
       recordings.push({
+        hasDay: Boolean(currentDay),
+        hasTitle,
         day,
         title,
         original,

@@ -4,12 +4,6 @@ import "./style.css";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
-// Automatically load admin token (no login screen)
-const TOKEN =
-  import.meta.env.VITE_ADMIN_TOKEN ||
-  localStorage.getItem("token") ||
-  "";
-
 function App() {
   const [recs, setRecs] = useState([]);
   const [paste, setPaste] = useState("");
@@ -21,16 +15,10 @@ function App() {
   const [answer, setAnswer] = useState(null);
   const [asking, setAsking] = useState(false);
 
-  const headers = {
-    "X-Admin-Token": TOKEN
-  };
+  // Public app: no admin token needed
+  const headers = {};
 
   const load = async () => {
-    if (!TOKEN) {
-      setMsg("Admin token is not configured. Check frontend .env.");
-      return;
-    }
-
     try {
       const r = await fetch(`${API}/api/recordings`, {
         headers
@@ -246,34 +234,7 @@ function App() {
           <div className="avatar">AI</div>
         </header>
 
-        {!TOKEN && (
-          <div className="notice" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <span>Enter your admin token (saved only in this browser):</span>
-            <input
-              type="password"
-              placeholder="Admin token"
-              style={{ flex: 1, minWidth: 220, padding: "8px 12px", borderRadius: 8 }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && e.target.value.trim()) {
-                  localStorage.setItem("token", e.target.value.trim());
-                  window.location.reload();
-                }
-              }}
-              onChange={(e) => (window.__tok = e.target.value)}
-            />
-            <button
-              onClick={() => {
-                if (window.__tok?.trim()) {
-                  localStorage.setItem("token", window.__tok.trim());
-                  window.location.reload();
-                }
-              }}
-            >
-              Save
-            </button>
-          </div>
-        )}
-        {TOKEN && msg && <div className="notice">{msg}</div>}
+        {msg && <div className="notice">{msg}</div>}
 
         {tab === "dashboard" && (
           <>
